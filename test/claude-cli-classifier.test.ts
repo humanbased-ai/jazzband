@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ClaudeCliClassifier } from "../src/triage/claudeCliClassifier.js";
+import { ClaudeCliVerifier } from "../src/triage/claudeCliVerifier.js";
 import type { SpawnAgent } from "../src/agent/claudeClient.js";
 import type { Issue } from "../src/core/types.js";
 
@@ -55,4 +56,28 @@ test("rejects an invalid verdict and a failed CLI run", async () => {
 
   const failed: SpawnAgent = async () => ({ code: 1, timedOut: false, stdout: "" });
   await assert.rejects(new ClaudeCliClassifier({ spawnAgent: failed }).classify(issue()), /classify failed/);
+});
+
+test("a missing risk assessment cannot qualify a report as low risk", async () => {
+  const spawnAgent: SpawnAgent = async () => ({
+    code: 0, timedOut: false, stdout: envelope('{"verdict":"fixable","fixArea":"Button.tsx"}'),
+  });
+  const result = await new ClaudeCliClassifier({ spawnAgent }).classify(issue());
+  assert.notEqual(result.risk, "normal");
+});
+
+test("both report readers run without built-in tools or user MCP servers", async () => {
+  const launches: string[][] = [];
+  const spawnAgent: SpawnAgent = async (_command, args) => {
+    launches.push(args);
+    const result = launches.length === 1 ? '{"verdict":"fixable","risk":"normal","fixArea":"Button"}' : '{"safe":true}';
+    return { code: 0, timedOut: false, stdout: envelope(result) };
+  };
+  const classification = await new ClaudeCliClassifier({ spawnAgent }).classify(issue());
+  await new ClaudeCliVerifier({ spawnAgent }).verify(issue(), classification);
+  assert.equal(launches.length, 2);
+  for (const args of launches) {
+    assert.equal(args[args.indexOf("--tools") + 1], "");
+    assert.ok(args.includes("--strict-mcp-config"));
+  }
 });

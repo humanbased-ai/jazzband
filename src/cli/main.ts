@@ -21,7 +21,7 @@ import { CostMeter } from "../runtime/cost.js";
 import { summarizeDelivery, type PrRow } from "../runtime/feedback.js";
 import { defaultExec } from "../runtime/delivery.js";
 import { ClaudeCliVerifier } from "../triage/claudeCliVerifier.js";
-import { planTriage } from "../triage/engine.js";
+import { canScreenBug, planTriage } from "../triage/engine.js";
 import { applyTriage } from "../triage/executor.js";
 import type { Classifier } from "../triage/types.js";
 
@@ -139,7 +139,7 @@ function loadCliConfig(flags: Record<string, string | boolean>): { config: Servi
 }
 
 /** Wrap a LinearClient as a RuntimeSource, optionally capping candidates per --limit. */
-function toSource(client: LinearClient, flags: Record<string, string | boolean>): RuntimeSource {
+function toSource(client: LinearClient, flags: Record<string, string | boolean>, intake = false): RuntimeSource {
   const raw = Number(stringFlag(flags, "limit"));
   const limit = Number.isInteger(raw) && raw > 0 ? raw : undefined;
   const only = stringFlag(flags, "issue")?.toLowerCase();
@@ -147,6 +147,10 @@ function toSource(client: LinearClient, flags: Record<string, string | boolean>)
     fetchCandidateIssues: async () => {
       let issues = await client.fetchCandidateIssues();
       if (only) issues = issues.filter((i) => i.identifier.toLowerCase() === only);
+      // A labeled or protected issue at the top of the page must not starve a bounded poll.
+      if (intake) {
+        issues = issues.filter((i) => canScreenBug(i) && (flags.retriage || !hasVerdict(i)));
+      }
       return limit ? issues.slice(0, limit) : issues;
     },
     fetchIssueStatesByIds: (ids) => client.fetchIssueStatesByIds(ids),
@@ -194,6 +198,7 @@ let report: (text: string) => void = (text) => console.log(text);
 /** Shared USD meter for the current command; onCost feeds every Claude call into it. */
 let costMeter = new CostMeter();
 const onCost = (usd: number | undefined): void => costMeter.add(usd);
+const hasVerdict = (issue: Issue): boolean => issue.labels.some((l) => l.startsWith("triage:"));
 
 /** Classify + (optionally) label the project's candidates. */
 async function doTriage(
@@ -203,11 +208,12 @@ async function doTriage(
   execute: boolean,
   retriage = false,
   strict = false,
+  verifiedIntake?: Map<string, Issue>,
 ): Promise<void> {
   const all = await source.fetchCandidateIssues();
   // Skip re-classifying issues that already carry a triage:* verdict — saves the LLM call.
   // New/unlabeled issues are always classified; --retriage forces a full re-run.
-  const issues = retriage ? all : all.filter((i) => !i.labels.some((l) => l.startsWith("triage:")));
+  const issues = retriage ? all : all.filter((i) => !hasVerdict(i));
   const skipped = all.length - issues.length;
   if (skipped > 0) report(`triage: skipped ${skipped} already-triaged (use --retriage to re-run)`);
   if (issues.length === 0) {
@@ -228,6 +234,12 @@ async function doTriage(
   report(`triage: cost ${costMeter.summary()}`);
   if (execute) {
     const result = await applyTriage(plan, new LinearWriteClient(config.tracker));
+    if (config.triage.mode === "bug-intake" && verifiedIntake) {
+      for (const { issue, promote } of plan.decisions) {
+        if (promote) verifiedIntake.set(issue.id, issue);
+        else verifiedIntake.delete(issue.id);
+      }
+    }
     report(`triage applied: labeled ${result.labeled}; promoted ${result.promoted}`);
   } else {
     report(`triage dry-run — ${plan.decisions.length} classified. Add --execute to write labels.`);
@@ -241,6 +253,7 @@ async function doRun(
   source: RuntimeSource,
   execute: boolean,
   once: boolean,
+  verifiedIntake?: Map<string, Issue>,
 ): Promise<void> {
   if (!execute) {
     const runtime = new Runtime({ config, source, worker: async () => ({ ok: true }), now: () => Date.now() });
@@ -282,7 +295,7 @@ async function doRun(
     })(issue);
     return { ok };
   };
-  await runDelivery({ config, source, worker, now: () => Date.now(), log: (m) => console.error(m) }, { once });
+  await runDelivery({ config, source, worker, verifiedIntake, now: () => Date.now(), log: (m) => console.error(m) }, { once });
   report(`run: cost ${costMeter.summary()}`);
 }
 
@@ -383,7 +396,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (command === "triage") {
     try {
       const { config } = loadCliConfig(flags);
-      const source = toSource(new LinearClient(config.tracker), flags);
+      const source = toSource(new LinearClient(config.tracker), flags, config.triage.mode === "bug-intake");
       const classifier = await smartClassifier(config);
       await doTriage(config, source, classifier, Boolean(flags.execute), Boolean(flags.retriage), Boolean(flags.strict));
       return 0;
@@ -397,6 +410,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if (command === "run") {
     try {
       const { config, promptTemplate } = loadCliConfig(flags);
+      if (config.triage.mode === "bug-intake") {
+        throw new JazzbandError("config_validation_error", "Bug intake needs fresh verification. Use watch --once with your workflow.");
+      }
       costMeter = new CostMeter(config.budgetUsd);
       const client = new LinearClient(config.tracker);
       if (flags.execute) await startupCleanup(config, client);
@@ -441,11 +457,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       process.on("SIGTERM", onSignal);
       console.error(`watch: ${config.tracker.projectSlug} every ${config.polling.intervalMs}ms${execute ? " (EXECUTE)" : " (dry-run)"}`);
 
+      const verifiedIntake = new Map<string, Issue>();
       for (;;) {
         store?.tick(new Date().toISOString());
-        const source = toSource(new LinearClient(config.tracker), flags);
-        await doTriage(config, source, classifier, execute, Boolean(flags.retriage), Boolean(flags.strict));
-        await doRun(config, promptTemplate, source, execute, true);
+        const client = new LinearClient(config.tracker);
+        const intake = config.triage.mode === "bug-intake";
+        const source = toSource(client, flags, intake);
+        await doTriage(config, source, classifier, execute, Boolean(flags.retriage), Boolean(flags.strict), verifiedIntake);
+        // Re-read the actual label and unchanged report immediately before dispatch.
+        const delivery = intake ? toSource(client, { ...flags, limit: false }) : source;
+        await doRun(config, promptTemplate, delivery, execute, true, verifiedIntake);
         if (flags.once || stopping) return 0;
         await sleep(config.polling.intervalMs);
         if (stopping) return 0;

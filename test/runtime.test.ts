@@ -56,6 +56,36 @@ test("only dispatches issues labeled triage:fixable", async () => {
   assert.deepEqual(worked, ["a"]);
 });
 
+test("bug intake requires a fresh matching approval and consumes it before the next poll", async () => {
+  const cfg = config({
+    triage: { mode: "bug-intake" },
+    tracker: { kind: "linear", api_key: "test", project_slug: "bugs", active_states: ["Triage"] },
+  });
+  const report = (id: string) => issue(id, ["bug", "triage:fixable"], "Triage");
+  const candidates = [
+    report("approved"),
+    report("label-only"),
+    { ...report("edited"), description: "different report" },
+    { ...report("linked"), prNumber: 42 },
+    { ...report("duplicate"), labels: ["triage:fixable", "triage:duplicate"] },
+    { ...report("sensitive"), labels: ["triage:fixable", "security"] },
+  ];
+  const verifiedIntake = new Map(
+    ["approved", "edited", "linked", "duplicate", "sensitive"].map((id) => [id, report(id)]),
+  );
+  const worked: string[] = [];
+  const runtime = new Runtime({
+    config: cfg,
+    source: source(candidates),
+    verifiedIntake,
+    worker: async (i) => { worked.push(i.id); return { ok: true }; },
+    now: () => 0,
+  });
+  await Promise.all(await runtime.tick());
+  await Promise.all(await runtime.tick());
+  assert.deepEqual(worked, ["approved"]);
+});
+
 test("a successful worker releases the claim so it is not re-dispatched while terminal", async () => {
   let calls = 0;
   const worker: Worker = async () => {

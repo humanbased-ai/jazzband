@@ -13,6 +13,7 @@ tracker:
   kind: linear
   api_key: $LINEAR_API_KEY
   project_slug: 5cbb086a2964
+  active_states: [Triage, Backlog, Todo]
 classifier:
   runner: claude-cli
 delivery:
@@ -24,4 +25,20 @@ delivery:
     - .env
 ```
 
-Start with [`examples/bug-intake.WORKFLOW.md`](../examples/bug-intake.WORKFLOW.md), set `JAZZBAND_WORKSPACE_ROOT`, then run `jzb watch --workflow bug-intake.WORKFLOW.md --execute`. The command writes only Linear labels/comments and PR links; it never calls the bug-report accept/reward APIs.
+## Check and run
+
+Portal reports enter Linear in `Triage`. Update existing workflow copies and remove stale `--states` flags, which override the file. Use [the example](../examples/bug-intake.WORKFLOW.md) from the repository root and configure `LINEAR_API_KEY`, `JAZZBAND_WORKSPACE_ROOT`, and authenticated Claude CLI access on the scheduler host. Repair runs also need GitHub access and the repository's verification tools.
+
+```sh
+jzb check --workflow examples/bug-intake.WORKFLOW.md
+jzb doctor --workflow examples/bug-intake.WORKFLOW.md
+jzb triage --workflow examples/bug-intake.WORKFLOW.md --limit 5
+```
+
+The last command classifies up to five eligible reports without writing to Linear. Check the verdicts before enabling a single watcher. The limit applies after skipping previously classified reports, protected tickets and reports with a linked PR. Reports with matching fingerprints in one batch point to the oldest member.
+
+```sh
+jzb watch --workflow examples/bug-intake.WORKFLOW.md --limit 5 --execute
+```
+
+The watcher can post labels and comments and open a verified repair PR. Each dispatch requires a fresh verification from this watcher and an unchanged report. A stored `triage:fixable` label alone cannot launch a repair through `run`. If the watcher stopped after labeling a verified report but before dispatch, check for an existing PR and use `watch --once --issue IN-123 --retriage` with the same workflow to recheck one report. Review the result before adding `--execute`.
