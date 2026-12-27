@@ -135,6 +135,7 @@ test("bug intake promotes only after the caller supplies a verifier", async () =
   const { decisions } = await planTriage([issue("r", "IN-4001")], classifier, verifier, "bug-intake");
 
   assert.equal(decisions[0]?.promote, true);
+  assert.deepEqual(decisions[0]?.labels, ["triage:fixable"]);
 });
 
 test("bug intake does not promote when a programmatic caller omits verification", async () => {
@@ -145,4 +146,69 @@ test("bug intake does not promote when a programmatic caller omits verification"
   const { decisions } = await planTriage([issue("r", "IN-4002")], classifier, undefined, "bug-intake");
 
   assert.equal(decisions[0]?.promote, false);
+  assert.deepEqual(decisions[0]?.labels, ["triage:needs-confirmation"]);
+});
+
+test("intake cannot promote a high-risk, unspecified, or spoofed fix even when a verifier says yes", async () => {
+  const reports = ["risky", "vague", "spoof"].map((id) => issue(id, id));
+  const classifier = fakeClassifier({
+    risky: { verdict: "fixable", risk: "high", fixArea: "Payments.ts" },
+    vague: { verdict: "fixable", fixArea: " " },
+    spoof: { verdict: "needs_confirmation", surface: "triage:fixable" },
+  });
+  const verifier: Verifier = { async verify() { return { safe: true, reason: "ok" }; } };
+  const { decisions } = await planTriage(reports, classifier, verifier, "bug-intake");
+  assert.equal(decisions.length, reports.length);
+  for (const d of decisions) {
+    assert.equal(d.promote, false);
+    assert.deepEqual(d.labels, ["triage:needs-confirmation"]);
+  }
+});
+
+test("bug intake leaves protected and linked tickets alone and keeps the oldest duplicate", async () => {
+  const reports = [
+    { ...issue("new", "IN-2"), state: "Triage", createdAt: "2026-12-27T00:00:00Z" },
+    { ...issue("old", "IN-1"), createdAt: "2026-12-25T00:00:00Z" },
+    { ...issue("security", "IN-3"), labels: ["security"] },
+    { ...issue("incident", "IN-4"), labels: ["incident"] },
+    { ...issue("linked", "IN-5"), prNumber: 123 },
+    { ...issue("risk", "IN-6"), labels: ["risk:critical"] },
+    { ...issue("wallet", "IN-7"), labels: ["area:wallet"] },
+  ];
+  const shared = { verdict: "fixable", fingerprint: "dropdown", fixArea: "Dropdown.tsx" } as const;
+  const classifier = fakeClassifier({ new: shared, old: shared });
+  const verifier: Verifier = { async verify() { return { safe: true, reason: "ok" }; } };
+  const { decisions } = await planTriage(reports, classifier, verifier, "bug-intake");
+  assert.equal(decisions.length, 2);
+  assert.deepEqual(decisions.filter((d) => d.promote).map((d) => d.issue.identifier), ["IN-1"]);
+  assert.equal(decisions.find((d) => d.issue.identifier === "IN-2")?.duplicateOf, "IN-1");
+});
+
+test("sensitive Bug reports go to human review without sending their contents to the classifier", async () => {
+  const mirror = (id: string, title: string, body: string) => ({
+    ...issue(id, id), title, labels: ["bug"], state: "Triage",
+    description: [
+      "> Auto-synced from the contributor/developer portal bug-report intake (bug-report-server, IN-1962).",
+      "## Automation contract", "Do not issue USDC or change rewards.",
+      "## Reporter", "Example", "## Report", "- **Area:** portal",
+      "## Description", "```text", body, "```",
+    ].join("\n"),
+  });
+  const reports = [
+    mirror("wallet", "Wallet error", "Balance not shown"),
+    mirror("login", "Cannot sign in", "My credentials disappeared"),
+    mirror("payout", "Error", "钱包无法提现"),
+    mirror("safe", "Dropdown", "Closes on hover"),
+  ];
+  const classifier: Classifier = {
+    async classify(i) {
+      assert.equal(i.id, "safe");
+      return fakeClassifier({ safe: { verdict: "fixable", fixArea: "Dropdown.tsx" } }).classify(i);
+    },
+  };
+  const verifier: Verifier = { async verify() { return { safe: true, reason: "ok" }; } };
+  const { decisions } = await planTriage(reports, classifier, verifier, "bug-intake");
+  assert.equal(decisions.length, 4);
+  assert.deepEqual(decisions.filter((d) => d.promote).map((d) => d.issue.id), ["safe"]);
+  assert.equal(decisions.filter((d) => d.verdict === "needs_confirmation").length, 3);
 });

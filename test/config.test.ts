@@ -43,6 +43,13 @@ test("resolves tracker.api_key from a $VAR reference", () => {
   assert.equal(config.tracker.apiKey, "lin_api_123");
 });
 
+test("an opted-in bug repair needs a checkout and verification command", () => {
+  const triage = { mode: "bug-intake" };
+  const delivery = { repo: "test/repo" };
+  assert.throws(() => resolveConfig({ triage, delivery }, OPTS), /workspace.repo/);
+  assert.throws(() => resolveConfig({ triage, delivery, workspace: { repo: "checkout" } }, OPTS), /delivery.verify/);
+});
+
 test("treats a $VAR api_key that resolves to empty as missing", () => {
   const config = resolveConfig(
     { tracker: { kind: "linear", api_key: "$LINEAR_API_KEY", project_slug: "bugs" } },

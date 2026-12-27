@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { resolveConfig } from "../src/core/config.js";
+import { loadWorkflow } from "../src/core/workflow.js";
 import { LinearClient, type GraphQLResponse, type Transport } from "../src/linear/client.js";
 import { LinearError } from "../src/linear/errors.js";
 import { normalizeIssue } from "../src/linear/normalize.js";
@@ -56,6 +58,25 @@ test("normalizeIssue lowercases labels, extracts blockers and PR number", () => 
   assert.equal(issue.prNumber, 42);
   assert.deepEqual(issue.blockedBy, [{ id: "b1", identifier: "IN-9", state: "Todo" }]);
   assert.equal(issue.priority, null); // non-integer priority → null
+});
+
+test("the portal workflow polls new Triage reports and its existing backlog in one project", async () => {
+  const workflow = loadWorkflow("examples/bug-intake.WORKFLOW.md");
+  const { tracker, triage } = resolveConfig(workflow.config, {
+    workflowDir: "examples",
+    env: { LINEAR_API_KEY: "test", JAZZBAND_WORKSPACE_ROOT: "/tmp/bug-intake" },
+  });
+  assert.equal(triage.mode, "bug-intake");
+  const transport: Transport = async (_url, payload) => {
+    const { variables } = payload as { variables: { projectSlug: string; stateNames: string[] } };
+    assert.equal(variables.projectSlug, "5cbb086a2964");
+    const nodes = ["Triage", "Backlog", "Todo", "Done"]
+      .filter((name) => variables.stateNames.includes(name))
+      .map((name) => issueNode({ id: name, state: { name } }));
+    return ok({ data: { issues: { nodes, pageInfo: { hasNextPage: false } } } });
+  };
+  const issues = await new LinearClient(tracker, { transport }).fetchCandidateIssues();
+  assert.deepEqual(issues.map((i) => i.state), ["Triage", "Backlog", "Todo"]);
 });
 
 test("fetchCandidateIssues follows pagination across pages", async () => {

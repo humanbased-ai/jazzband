@@ -3,6 +3,7 @@ import { normalizeState } from "../core/normalize.js";
 import { failureBackoffMs, selectDispatch, type EligibilityContext } from "../core/scheduling.js";
 import { runningCountsByState } from "../core/tick.js";
 import type { Issue, ServiceConfig } from "../core/types.js";
+import { canScreenBug } from "../triage/engine.js";
 
 export interface RuntimeSource {
   fetchCandidateIssues(): Promise<Issue[]>;
@@ -20,6 +21,8 @@ export interface RuntimeDeps {
   now: () => number;
   /** Which candidates jazzband should actually work. Default: those labeled `triage:fixable`. */
   selectWorkable?: (issues: Issue[]) => Issue[];
+  /** Successful bug-intake verifications queued by watch. A Linear label alone is insufficient. */
+  verifiedIntake?: Map<string, Issue>;
   log?: (message: string) => void;
 }
 
@@ -84,6 +87,11 @@ export class Runtime {
       this.retryAt.delete(issue.id);
       return;
     }
+    if (this.deps.config.triage.mode === "bug-intake") {
+      this.claimed.delete(issue.id);
+      this.log(`repair blocked for ${issue.identifier}, fresh verification required`);
+      return;
+    }
     const attempt = (this.attempts.get(issue.id) ?? 0) + 1;
     this.attempts.set(issue.id, attempt);
     this.retryAt.set(issue.id, this.deps.now() + failureBackoffMs(attempt, this.deps.config.agent.maxRetryBackoffMs));
@@ -94,9 +102,15 @@ export class Runtime {
   /** Which issues this tick would dispatch, without launching workers (for dry-run/tests). */
   planDispatch(candidates: Issue[]): Issue[] {
     const now = this.deps.now();
-    const workable = (this.deps.selectWorkable ?? defaultWorkable)(candidates).filter(
-      (issue) => (this.retryAt.get(issue.id) ?? 0) <= now,
-    );
+    const workable = (this.deps.selectWorkable ?? defaultWorkable)(candidates).filter((issue) => {
+      if ((this.retryAt.get(issue.id) ?? 0) > now) return false;
+      if (this.deps.config.triage.mode !== "bug-intake") return true;
+      const approved = this.deps.verifiedIntake?.get(issue.id);
+      return approved && approved.state === issue.state && approved.identifier === issue.identifier &&
+        approved.title === issue.title && approved.description === issue.description &&
+        canScreenBug(issue) && issue.labels.includes("triage:fixable") &&
+        !issue.labels.some((l) => l.startsWith("triage:") && l !== "triage:fixable");
+    });
     const ctx: EligibilityContext = {
       activeStates: this.deps.config.tracker.activeStates,
       terminalStates: this.deps.config.tracker.terminalStates,
@@ -135,6 +149,7 @@ export class Runtime {
 
     const workers: Promise<void>[] = [];
     for (const issue of this.planDispatch(candidates)) {
+      this.deps.verifiedIntake?.delete(issue.id);
       this.claimed.add(issue.id);
       this.running.add(issue.id);
       this.runningStates.set(issue.id, issue.state);
