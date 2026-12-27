@@ -34,3 +34,14 @@ test("check returns 1 for a missing workflow file", async () => {
   const code = await main(["check", "--workflow", "/no/such/WORKFLOW.md"]);
   assert.equal(code, 1);
 });
+
+test("the portal project cannot bypass bug intake with a project-only or overridden delivery command", async (t) => {
+  const messages: string[] = [];
+  t.mock.method(console, "error", (message: string) => messages.push(message));
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected network access"); });
+  const path = workflowFile("---\ntriage: {mode: delivery}\ntracker: {kind: linear, api_key: test}\n---\n");
+  for (const extra of [[], ["--workflow", path]]) {
+    assert.equal(await main(["run", "--project", "5cbb086a2964", "--states", "Triage", "--once", ...extra]), 1);
+    assert.match(messages.at(-1)!, /bug-intake/);
+  }
+});

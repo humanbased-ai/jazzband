@@ -213,6 +213,13 @@ export function resolveConfig(rawConfig: RawConfig, options: ResolveConfigOption
   const codexRaw = asObject(rawConfig.codex, "codex");
   const classifierRaw = asObject(rawConfig.classifier, "classifier");
   const triageRaw = asObject(rawConfig.triage, "triage");
+  const triage = resolveTriage(triageRaw);
+  const delivery = resolveDelivery(asObject(rawConfig.delivery, "delivery"));
+  const repo = resolveSecret(workspaceRaw.repo, env, "workspace.repo");
+  if (triage.mode === "bug-intake" && delivery.repo) {
+    if (!repo?.trim()) fail("Bug repair requires workspace.repo");
+    if (!delivery.verify?.trim()) fail("Bug repair requires delivery.verify");
+  }
 
   const polling: PollingConfig = {
     intervalMs: optInt(pollingRaw.interval_ms, "polling.interval_ms", 30000),
@@ -231,15 +238,15 @@ export function resolveConfig(rawConfig: RawConfig, options: ResolveConfigOption
     polling,
     workspace: {
       root: expandWorkspaceRoot(workspaceRaw.root, env, options.workflowDir, tempDir),
-      repo: resolveSecret(workspaceRaw.repo, env, "workspace.repo"),
+      repo,
       base: optString(workspaceRaw.base, "workspace.base") ?? "main",
     },
     hooks,
     agent: resolveAgent(agentRaw),
     codex: resolveCodex(codexRaw),
     classifier: resolveClassifier(classifierRaw, env),
-    triage: resolveTriage(triageRaw),
-    delivery: resolveDelivery(asObject(rawConfig.delivery, "delivery")),
+    triage,
+    delivery,
     budgetUsd: typeof rawConfig.budget_usd === "number" && rawConfig.budget_usd > 0 ? rawConfig.budget_usd : 0,
   };
 }

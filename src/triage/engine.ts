@@ -14,8 +14,20 @@ const VERDICT_LABEL: Record<Verdict, string> = {
 /** Linear labels are normalized to lowercase. Never send human-only issues to a model. */
 export function canScreenBug(issue: Issue): boolean {
   return issue.prNumber === null && !issue.labels.some((label) =>
-    /^(?:security|incident|auth|identity|kyc|payments?|billing|infra|risk:critical|risk:high|hold:manual)(?:$|:)/.test(label),
+    SENSITIVE.test(label) || /^(?:incident|risk:critical|risk:high|hold)(?:$|:)/.test(label),
   );
+}
+
+const SENSITIVE = /(?:^|[^a-z])(?:wallets?|walletconnect|credentials?|auth(?:entication|orization)?|passwords?|passkeys?|log[ -]?in|sign[ -]?in|api[ _-]?keys?|tokens?|secrets?|security|identity|ky[cb]|payments?|billing|bank|payouts?|withdraw(?:als?)?|usdc|rewards?|refunds?|transfers?|infra(?:structure)?|migrations?)(?:$|[^a-z])|钱包|凭证|密码|密钥|登录|身份|支付|提现|转账|奖励|退款/i;
+
+function needsHumanReview(issue: Issue): boolean {
+  // The server's fixed contract mentions USDC on *every* report. Keep the
+  // submitted area and description, and don't strip sections in free-form issues.
+  const body = issue.description ?? "";
+  const report = body.startsWith("> Auto-synced from the contributor/developer portal bug-report intake ")
+    ? body.replace(/^[\s\S]*?\n## Report\r?\n/, "")
+    : body;
+  return SENSITIVE.test(issue.title) || SENSITIVE.test(report);
 }
 
 function labelsFor(classification: Classification, mode: TriageMode): string[] {
@@ -45,7 +57,15 @@ export async function planTriage(
     const created = (i: Issue) => i.createdAt ? Date.parse(i.createdAt) : Infinity;
     issues = issues.filter(canScreenBug).sort((a, b) => created(a) - created(b) || a.id.localeCompare(b.id));
   }
-  const classifications = await Promise.all(issues.map((issue) => classifier.classify(issue)));
+  const classifications = await Promise.all(issues.map(async (issue): Promise<Classification> => {
+    if (mode === "bug-intake" && needsHumanReview(issue)) {
+      return {
+        issueId: issue.id, verdict: "needs_confirmation", fingerprint: "", risk: "high", surface: "", fixArea: "",
+        reason: "Potentially sensitive report. Human review required.",
+      };
+    }
+    return classifier.classify(issue);
+  }));
   const byId = new Map(classifications.map((c) => [c.issueId, c]));
   const identifierById = new Map(issues.map((issue) => [issue.id, issue.identifier]));
 
@@ -57,7 +77,7 @@ export async function planTriage(
     if (duplicateOf.has(issue.id)) continue;
     const c = byId.get(issue.id)!;
     if (c.verdict !== "fixable") continue;
-    if (mode === "bug-intake" && (!verifier || c.risk !== "normal" || !c.fixArea.trim())) {
+    if (mode === "bug-intake" && (!verifier || c.risk !== "normal" || !c.fixArea.trim() || SENSITIVE.test(c.fixArea))) {
       byId.set(issue.id, { ...c, verdict: "needs_confirmation", reason: "Needs a verified low-risk fix area." });
     } else if (verifier) {
       const { safe, reason } = await verifier.verify(issue, c);
